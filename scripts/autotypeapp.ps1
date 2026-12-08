@@ -5,6 +5,75 @@ Add-Type -AssemblyName System.Drawing
 # Auto-Type - Pure PowerShell / SendKeys
 # ============================================================
 
+# Windows API declared in memory with Reflection.Emit. Unlike Add-Type with C# code,
+# this needs no compiler and writes no temp files, so it also works inside a ps2exe .exe.
+$asmBuilder = [System.Reflection.Emit.AssemblyBuilder]::DefineDynamicAssembly(
+    (New-Object System.Reflection.AssemblyName("AutoTypeDyn")),
+    [System.Reflection.Emit.AssemblyBuilderAccess]::Run)
+$typeBuilder = $asmBuilder.DefineDynamicModule("AutoTypeDyn").DefineType(
+    "NativeApi", "Public,Class,Sealed,Abstract")
+
+function Add-NativeMethod {
+    param([string]$Dll, [string]$Name, [type]$Return, [type[]]$Params)
+    $mb = $typeBuilder.DefinePInvokeMethod(
+        $Name, $Dll, "Public,Static,PinvokeImpl",
+        [System.Reflection.CallingConventions]::Standard,
+        $Return, $Params,
+        [System.Runtime.InteropServices.CallingConvention]::Winapi,
+        [System.Runtime.InteropServices.CharSet]::Auto)
+    $mb.SetImplementationFlags($mb.GetMethodImplementationFlags() -bor [System.Reflection.MethodImplAttributes]::PreserveSig)
+}
+
+Add-NativeMethod "user32.dll" "GetWindow" ([IntPtr]) @([IntPtr], [uint32])
+Add-NativeMethod "user32.dll" "IsWindowVisible" ([bool]) @([IntPtr])
+Add-NativeMethod "user32.dll" "IsIconic" ([bool]) @([IntPtr])
+Add-NativeMethod "user32.dll" "GetWindowTextLength" ([int]) @([IntPtr])
+Add-NativeMethod "user32.dll" "GetWindowText" ([int]) @([IntPtr], [System.Text.StringBuilder], [int])
+Add-NativeMethod "user32.dll" "GetWindowThreadProcessId" ([uint32]) @([IntPtr], [uint32].MakeByRefType())
+Add-NativeMethod "user32.dll" "GetWindowLong" ([int]) @([IntPtr], [int])
+Add-NativeMethod "user32.dll" "SetForegroundWindow" ([bool]) @([IntPtr])
+Add-NativeMethod "user32.dll" "ShowWindow" ([bool]) @([IntPtr], [int])
+Add-NativeMethod "user32.dll" "keybd_event" ([void]) @([byte], [byte], [uint32], [UIntPtr])
+Add-NativeMethod "dwmapi.dll" "DwmGetWindowAttribute" ([int]) @([IntPtr], [int], [int].MakeByRefType(), [int])
+
+$Native = $typeBuilder.CreateType()
+
+function Invoke-ReleaseModifiers {
+    # ALT, TAB, SHIFT, CTRL, LWIN
+    foreach ($vk in 0x12, 0x09, 0x10, 0x11, 0x5B) {
+        $Native::keybd_event([byte]$vk, [byte]0, [uint32]2, [UIntPtr]::Zero) # 2 = KEYEVENTF_KEYUP
+    }
+}
+
+function Set-PreviousWindowFocus {
+    param([IntPtr]$Self)
+
+    $ownPid = [uint32]0
+    [void]$Native::GetWindowThreadProcessId($Self, [ref]$ownPid)
+
+    $h = $Native::GetWindow($Self, [uint32]2) # GW_HWNDNEXT: next window down the Z-order
+    while ($h -ne [IntPtr]::Zero) {
+        $cloaked = 0
+        [void]$Native::DwmGetWindowAttribute($h, 14, [ref]$cloaked, 4)
+        $isTool = ($Native::GetWindowLong($h, -20) -band 0x80) -ne 0 # WS_EX_TOOLWINDOW
+        $winPid = [uint32]0
+        [void]$Native::GetWindowThreadProcessId($h, [ref]$winPid)
+
+        # Skip our own process windows (e.g. the console window shown by the exe)
+        if ($winPid -ne $ownPid -and $Native::IsWindowVisible($h) -and $cloaked -eq 0 -and -not $isTool -and $Native::GetWindowTextLength($h) -gt 0) {
+            $sb = New-Object System.Text.StringBuilder 256
+            [void]$Native::GetWindowText($h, $sb, 256)
+            if ($Native::IsIconic($h)) { [void]$Native::ShowWindow($h, 9) } # SW_RESTORE
+            $ok = $Native::SetForegroundWindow($h)
+            $script:TargetInfo = "target='$($sb.ToString())' focus=$ok"
+            return $ok
+        }
+        $h = $Native::GetWindow($h, [uint32]2)
+    }
+    $script:TargetInfo = "no target window"
+    return $false
+}
+
 $form = New-Object System.Windows.Forms.Form
 $form.Text = "Auto-Type"
 $form.Size = New-Object System.Drawing.Size(700, 400)
@@ -63,14 +132,22 @@ function Send-AutoTypeText {
         }
     } 
 
-    # Switch away from this application and go back to the previous focused app
-    [System.Windows.Forms.SendKeys]::Send("%{TAB}")
-    
+    # Release any modifier that may be stuck, then focus the previous window directly
+    # (synthetic ALT+TAB is unreliable and can leave ALT/TAB held down)
+    Invoke-ReleaseModifiers
+
+    if (-not (Set-PreviousWindowFocus -Self $form.Handle)) {
+        return $false
+    }
+
     # Give time for the switch before starting typing
-    Start-Sleep -Seconds 1
+    Start-Sleep -Milliseconds 700
 
     # Type the string
-    [System.Windows.Forms.SendKeys]::Send($escaped)
+    [System.Windows.Forms.SendKeys]::Send($escaped.ToString())
+
+    Invoke-ReleaseModifiers
+    return $true
 }
 
 # ------------------------------------------------------------
@@ -136,8 +213,8 @@ $form.Controls.Add($textBox)
 
 $status = New-Object System.Windows.Forms.Label
 $status.Text = "Ready"
-$status.Location = New-Object System.Drawing.Point(20, 310)
-$status.Size = New-Object System.Drawing.Size(150, 25)
+$status.Location = New-Object System.Drawing.Point(20, 335)
+$status.Size = New-Object System.Drawing.Size(645, 25)
 $status.ForeColor = [System.Drawing.Color]::DarkGreen
 
 $form.Controls.Add($status)
@@ -161,10 +238,25 @@ $button.Add_Click({
             return
         }
 
-        Send-AutoTypeText -Text $text -StripIndent $stripCheck.Checked
+        try {
+            $sent = Send-AutoTypeText -Text $text -StripIndent $stripCheck.Checked
+        }
+        catch {
+            # -noConsole hides errors in the exe, so show them
+            [System.Windows.Forms.MessageBox]::Show($_.Exception.ToString(), "Auto-Type error") | Out-Null
+            $status.Text = "Error."
+            $status.ForeColor = [System.Drawing.Color]::DarkRed
+            return
+        }
 
-        $status.Text = "Text sent."
-        $status.ForeColor = [System.Drawing.Color]::DarkGreen
+        if ($sent) {
+            $status.Text = "Sent. $script:TargetInfo"
+            $status.ForeColor = [System.Drawing.Color]::DarkGreen
+        }
+        else {
+            $status.Text = "Failed: $script:TargetInfo"
+            $status.ForeColor = [System.Drawing.Color]::DarkRed
+        }
     })
 
 $form.Controls.Add($button)

@@ -34,5 +34,6 @@ const markdownNotes = {
     "notes_useful_python_scripts",
     "howto_ADOBE_DRM_REMOVAL_GUIDE",
     "notes_autotypePSScript",
+    "notes_useful_hwinfo_script",
   ],
 };
